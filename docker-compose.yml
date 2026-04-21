@@ -1,0 +1,29 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: document-processor:latest
+    container_name: document-processor-api
+    ports:
+      - "8080:8080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      # The default connection string in appsettings.json writes to the current directory;
+      # we map that through a volume below so data survives container restarts.
+      ConnectionStrings__DocumentProcessor: "Data Source=/app/data/document-processor.db"
+    volumes:
+      # Persist the SQLite database between restarts.
+      - ./docker-data/db:/app/data
+      # Make the sample documents visible inside the container so you can POST
+      # with "folderPath": "/app/documents".
+      - ./data/documents:/app/documents:ro
+      # Persist rolling logs to the host for inspection.
+      - ./docker-data/logs:/app/logs
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--spider", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
