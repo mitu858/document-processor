@@ -14,6 +14,15 @@ namespace DocumentProcessor.Application.Services;
 /// signals on the corresponding handle. All state transitions are validated against
 /// ProcessStateMachine via the Process entity's methods.
 ///
+/// Lifetime contract:
+///  - This class is registered as Singleton because the handle registry MUST survive
+///    across HTTP requests (otherwise stop/pause/resume issued by a second request
+///    would find an empty registry).
+///  - IProcessRepository is Scoped (it wraps DbContext, which is not thread-safe).
+///    A Singleton cannot receive a Scoped service by constructor injection, so we
+///    resolve the repository on demand from IServiceScopeFactory inside a tight
+///    using-scope per operation. This is the canonical pattern for mixing lifetimes.
+///
 /// Concurrency notes:
 ///  - The handle registry is a ConcurrentDictionary (many readers + occasional writers);
 ///  - Each worker runs on its own Task via Task.Run, so concurrent processes run in parallel;
@@ -23,7 +32,6 @@ namespace DocumentProcessor.Application.Services;
 /// </summary>
 public sealed class ProcessManager : IProcessManager, IAsyncDisposable
 {
-    private readonly IProcessRepository _repository;
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<ProcessManager> _logger;
     private readonly ILoggerFactory _loggerFactory;
@@ -33,12 +41,10 @@ public sealed class ProcessManager : IProcessManager, IAsyncDisposable
     private readonly ConcurrentDictionary<Guid, ProcessHandle> _handles = new();
 
     public ProcessManager(
-        IProcessRepository repository,
         IServiceScopeFactory scopeFactory,
         ILogger<ProcessManager> logger,
         ILoggerFactory loggerFactory)
     {
-        _repository = repository;
         _scopeFactory = scopeFactory;
         _logger = logger;
         _loggerFactory = loggerFactory;
@@ -47,7 +53,15 @@ public sealed class ProcessManager : IProcessManager, IAsyncDisposable
     public async Task<Process> StartNewAsync(string folderPath, int batchSize, CancellationToken cancellationToken = default)
     {
         var process = Process.Create(folderPath, batchSize);
-        await _repository.AddAsync(process, cancellationToken);
+
+        // Scope is contained: we only use it to persist the initial record.
+        // The worker (spawned below) creates its own scope inside RunWorkerAsync,
+        // so by the time this scope disposes, no one is still using its DbContext.
+        using (var scope = _scopeFactory.CreateScope())
+        {
+            var repo = scope.ServiceProvider.GetRequiredService<IProcessRepository>();
+            await repo.AddAsync(process, cancellationToken);
+        }
 
         var handle = new ProcessHandle(process.Id);
         _handles[process.Id] = handle;
@@ -62,7 +76,10 @@ public sealed class ProcessManager : IProcessManager, IAsyncDisposable
 
     public async Task<Process> StopAsync(Guid processId, CancellationToken cancellationToken = default)
     {
-        var process = await GetAsync(processId, cancellationToken);
+        using var scope = _scopeFactory.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IProcessRepository>();
+
+        var process = await LoadOrThrowAsync(repo, processId, cancellationToken);
 
         // The state machine refuses transitions from terminal states - surface that
         // as the domain exception the API middleware translates to 409.
@@ -74,7 +91,7 @@ public sealed class ProcessManager : IProcessManager, IAsyncDisposable
         // Mark STOPPED immediately for a snappy API response, then signal the worker.
         // The worker will observe cancellation on its next batch boundary and exit.
         process.MarkStopped();
-        await _repository.UpdateAsync(process, cancellationToken);
+        await repo.UpdateAsync(process, cancellationToken);
 
         if (_handles.TryGetValue(processId, out var handle))
         {
@@ -88,9 +105,12 @@ public sealed class ProcessManager : IProcessManager, IAsyncDisposable
 
     public async Task<Process> PauseAsync(Guid processId, CancellationToken cancellationToken = default)
     {
-        var process = await GetAsync(processId, cancellationToken);
+        using var scope = _scopeFactory.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IProcessRepository>();
+
+        var process = await LoadOrThrowAsync(repo, processId, cancellationToken);
         process.MarkPaused(); // state machine enforces RUNNING -> PAUSED
-        await _repository.UpdateAsync(process, cancellationToken);
+        await repo.UpdateAsync(process, cancellationToken);
 
         if (_handles.TryGetValue(processId, out var handle))
         {
@@ -101,9 +121,12 @@ public sealed class ProcessManager : IProcessManager, IAsyncDisposable
 
     public async Task<Process> ResumeAsync(Guid processId, CancellationToken cancellationToken = default)
     {
-        var process = await GetAsync(processId, cancellationToken);
+        using var scope = _scopeFactory.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IProcessRepository>();
+
+        var process = await LoadOrThrowAsync(repo, processId, cancellationToken);
         process.MarkRunning(); // state machine enforces PAUSED -> RUNNING
-        await _repository.UpdateAsync(process, cancellationToken);
+        await repo.UpdateAsync(process, cancellationToken);
 
         if (_handles.TryGetValue(processId, out var handle))
         {
@@ -114,14 +137,26 @@ public sealed class ProcessManager : IProcessManager, IAsyncDisposable
 
     public async Task<Process> GetAsync(Guid processId, CancellationToken cancellationToken = default)
     {
-        var process = await _repository.GetByIdAsync(processId, cancellationToken);
+        using var scope = _scopeFactory.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IProcessRepository>();
+        return await LoadOrThrowAsync(repo, processId, cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<Process>> ListAsync(CancellationToken cancellationToken = default)
+    {
+        using var scope = _scopeFactory.CreateScope();
+        var repo = scope.ServiceProvider.GetRequiredService<IProcessRepository>();
+        return await repo.ListAsync(cancellationToken);
+    }
+
+    // Tiny helper to keep each operation's scope block readable.
+    private static async Task<Process> LoadOrThrowAsync(IProcessRepository repo, Guid processId, CancellationToken ct)
+    {
+        var process = await repo.GetByIdAsync(processId, ct);
         return process ?? throw new ProcessNotFoundException(processId);
     }
 
-    public Task<IReadOnlyList<Process>> ListAsync(CancellationToken cancellationToken = default)
-        => _repository.ListAsync(cancellationToken);
-
-    // Runs inside a DI scope so the worker gets its own DbContext/Repository instance
+    // Runs inside its own DI scope so the worker gets its own DbContext/Repository instance
     // (important because DbContext is scoped and not thread-safe across the app).
     private async Task RunWorkerAsync(Guid processId, ProcessHandle handle)
     {
