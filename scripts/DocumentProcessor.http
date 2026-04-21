@@ -1,0 +1,67 @@
+### Document Processor API — request collection
+### Open this file in VS Code with the REST Client extension, or in Rider/IntelliJ (HTTP Client).
+### Run requests top to bottom the first time to exercise the full lifecycle.
+
+@host = http://localhost:5080
+@folder = ./data/documents
+@batchSize = 3
+
+### 1. Start a new process
+# @name start
+POST {{host}}/process/start
+Content-Type: application/json
+
+{
+  "folderPath": "{{folder}}",
+  "batchSize": {{batchSize}}
+}
+
+### Capture the id from the response above (VS Code REST Client does this via @name)
+@processId = {{start.response.body.processId}}
+
+### 2. Check status (poll this while it runs)
+GET {{host}}/process/status/{{processId}}
+
+### 3. Pause the process (bonus endpoint)
+POST {{host}}/process/pause/{{processId}}
+
+### 4. Resume the process (bonus endpoint)
+POST {{host}}/process/resume/{{processId}}
+
+### 5. Stop the process
+POST {{host}}/process/stop/{{processId}}
+
+### 6. Get final results (only works once status is terminal)
+GET {{host}}/process/results/{{processId}}
+
+### 7. List all processes
+GET {{host}}/process/list
+
+### 8. Validation failure - empty folderPath -> 400
+POST {{host}}/process/start
+Content-Type: application/json
+
+{
+  "folderPath": "",
+  "batchSize": 3
+}
+
+### 9. Unknown id -> 404
+GET {{host}}/process/status/00000000-0000-0000-0000-000000000000
+
+### 10. Results while still running -> 409
+# Start first, immediately request results - expect 409 conflict.
+# @name startQuick
+POST {{host}}/process/start
+Content-Type: application/json
+
+{
+  "folderPath": "{{folder}}",
+  "batchSize": 1
+}
+
+###
+GET {{host}}/process/results/{{startQuick.response.body.processId}}
+
+### Health check
+GET {{host}}/health
